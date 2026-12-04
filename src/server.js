@@ -257,6 +257,86 @@ app.post("/api/auth/logout", async (request, response) => {
   }
 });
 
+app.post("/api/contact-messages", async (request, response) => {
+  const senderName =
+    typeof request.body?.name === "string" ? request.body.name.trim() : "";
+  const messageBody =
+    typeof request.body?.message === "string" ? request.body.message.trim() : "";
+
+  if (!senderName || senderName.length > 100) {
+    return response.status(400).json({
+      error: "Name is required and must be 100 characters or fewer.",
+    });
+  }
+  if (!messageBody || messageBody.length > 5000) {
+    return response.status(400).json({
+      error: "Message is required and must be 5000 characters or fewer.",
+    });
+  }
+
+  try {
+    const result = await pool.query(
+      `INSERT INTO contact_messages (sender_name, message_body)
+       VALUES ($1, $2)
+       RETURNING message_id, sender_name, message_body, owner_reply, replied_at, created_at`,
+      [senderName, messageBody],
+    );
+    response.status(201).json({
+      message: "Your message has been sent.",
+      contactMessage: result.rows[0],
+    });
+  } catch (error) {
+    console.error("Could not save contact message:", error);
+    response.status(500).json({ error: "Could not save your message." });
+  }
+});
+
+app.get("/api/contact-messages", requireOwner, async (_request, response) => {
+  try {
+    const result = await pool.query(
+      `SELECT message_id, sender_name, message_body, owner_reply, replied_at, created_at
+       FROM contact_messages
+       ORDER BY created_at DESC, message_id DESC`,
+    );
+    response.json(result.rows);
+  } catch (error) {
+    console.error("Could not load contact messages:", error);
+    response.status(500).json({ error: "Could not load contact messages." });
+  }
+});
+
+app.patch("/api/contact-messages/:id/reply", requireOwner, async (request, response) => {
+  const messageId = request.params.id;
+  if (!/^[1-9]\d*$/.test(messageId)) {
+    return response.status(400).json({ error: "Message ID is invalid." });
+  }
+
+  const ownerReply =
+    typeof request.body?.reply === "string" ? request.body.reply.trim() : "";
+  if (!ownerReply || ownerReply.length > 5000) {
+    return response.status(400).json({
+      error: "Reply is required and must be 5000 characters or fewer.",
+    });
+  }
+
+  try {
+    const result = await pool.query(
+      `UPDATE contact_messages
+       SET owner_reply = $2, replied_at = NOW()
+       WHERE message_id = $1
+       RETURNING message_id, sender_name, message_body, owner_reply, replied_at, created_at`,
+      [messageId, ownerReply],
+    );
+    if (!result.rowCount) {
+      return response.status(404).json({ error: "Contact message not found." });
+    }
+    response.json(result.rows[0]);
+  } catch (error) {
+    console.error("Could not save contact reply:", error);
+    response.status(500).json({ error: "Could not save your reply." });
+  }
+});
+
 const imageTables = {
   slides: "slide_photos",
   content: "content_photos",
