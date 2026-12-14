@@ -40,6 +40,14 @@ function hashSessionToken(token) {
   return createHash("sha256").update(token).digest("hex");
 }
 
+function hashRecoveryCode(token) {
+  return createHash("sha256").update(token).digest("hex");
+}
+
+function isValidUserId(userId) {
+  return /^[1-9]\d*$/.test(userId) && BigInt(userId) <= 9223372036854775807n;
+}
+
 function setSessionCookie(response, token) {
   response.setHeader(
     "Set-Cookie",
@@ -67,13 +75,10 @@ async function findSessionUser(request) {
   return result.rows[0] || null;
 }
 
-async function requireOwner(request, response, next) {
+async function requireAuthenticated(request, response, next) {
   try {
     const user = await findSessionUser(request);
     if (!user) return response.status(401).json({ error: "Please sign in to continue." });
-    if (user.role !== "owner") {
-      return response.status(403).json({ error: "Owner access is required." });
-    }
     request.user = user;
     next();
   } catch (error) {
@@ -81,6 +86,312 @@ async function requireOwner(request, response, next) {
     response.status(500).json({ error: "Could not verify your session." });
   }
 }
+
+async function requireOwner(request, response, next) {
+  await requireAuthenticated(request, response, () => {
+    if (request.user.role !== "owner") {
+      return response.status(403).json({ error: "Owner access is required." });
+    }
+    next();
+  });
+}
+
+function validateTenantStayDates(body) {
+  const arrivalDate = typeof body.arrival_date === "string" ? body.arrival_date : "";
+  const departureDate = typeof body.departure_date === "string" ? body.departure_date : "";
+  const errors = [];
+  const parseDate = (value) => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+    const date = new Date(`${value}T00:00:00.000Z`);
+    return !Number.isNaN(date.getTime()) &&
+      date.toISOString().slice(0, 10) === value &&
+      value >= "0001-01-01"
+      ? date
+      : null;
+  };
+  const arrival = parseDate(arrivalDate);
+  const departure = parseDate(departureDate);
+
+  if (!arrival) errors.push("Enter a valid arrival date.");
+  if (!departure) errors.push("Enter a valid departure date.");
+  if (arrival && departure && departureDate < arrivalDate) {
+    errors.push("Departure date must be on or after the arrival date.");
+  }
+
+  return {
+    errors,
+    value: { arrival_date: arrivalDate, departure_date: departureDate },
+  };
+}
+
+function validateTenant(body) {
+  const errors = [];
+  const { value: stayDates, errors: stayDateErrors } = validateTenantStayDates(body);
+  const parseInteger = (value) => {
+    if (typeof value !== "number" && typeof value !== "string") return NaN;
+    if (typeof value === "string" && !value.trim()) return NaN;
+    return Number(value);
+  };
+  const fullName = typeof body.full_name === "string" ? body.full_name.trim() : "";
+  const nationality = typeof body.nationality === "string" ? body.nationality.trim() : "";
+  const gender = body.gender;
+  const dateOfBirth = typeof body.date_of_birth === "string" ? body.date_of_birth : "";
+  const apartmentId = parseInteger(body.apartment_id);
+  const numberOfAdults = parseInteger(body.number_of_adults);
+  const numberOfChildren = parseInteger(body.number_of_children);
+  const rentAmount = String(body.rent_amount ?? "");
+  const securityDeposit = String(body.security_deposit ?? "");
+  const validAmount = /^(?:\d{1,10})(?:\.\d{1,2})?$/.test(rentAmount);
+  const validDeposit = /^(?:\d{1,10})(?:\.\d{1,2})?$/.test(securityDeposit);
+  const rentCents = validAmount
+    ? BigInt(rentAmount.split(".")[0]) * 100n + BigInt((rentAmount.split(".")[1] || "").padEnd(2, "0"))
+    : null;
+  const depositCents = validDeposit
+    ? BigInt(securityDeposit.split(".")[0]) * 100n + BigInt((securityDeposit.split(".")[1] || "").padEnd(2, "0"))
+    : null;
+
+  if (!fullName || fullName.length > 150) {
+    errors.push("Tenant name is required and must be 150 characters or fewer.");
+  }
+  if (!Number.isInteger(apartmentId) || apartmentId < 1) {
+    errors.push("Select a valid apartment unit.");
+  }
+  if (!Number.isInteger(numberOfAdults) || numberOfAdults < 0 || numberOfAdults > 2147483647) {
+    errors.push("Number of adults must be a non-negative whole number.");
+  }
+  if (!Number.isInteger(numberOfChildren) || numberOfChildren < 0 || numberOfChildren > 2147483647) {
+    errors.push("Number of children must be a non-negative whole number.");
+  }
+  if (
+    Number.isInteger(numberOfAdults) &&
+    Number.isInteger(numberOfChildren) &&
+    (numberOfAdults + numberOfChildren < 1 || numberOfAdults + numberOfChildren > 2147483647)
+  ) {
+    errors.push("At least one person is required and the household size must fit the supported range.");
+  }
+  if (!validAmount) {
+    errors.push("Monthly rent must be a non-negative amount with up to two decimal places.");
+  }
+  if (!validDeposit) {
+    errors.push("Security deposit must be a non-negative amount with up to two decimal places.");
+  }
+  if (
+    rentCents !== null &&
+    depositCents !== null &&
+    rentCents + depositCents > 999999999999n
+  ) {
+    errors.push("Rent plus security deposit exceeds the supported total.");
+  }
+  if (!nationality || nationality.length > 100) {
+    errors.push("Nationality is required and must be 100 characters or fewer.");
+  }
+  if (!["Male", "Female", "Other", "Prefer not to say"].includes(gender)) {
+    errors.push("Select a valid gender.");
+  }
+  const parsedDate = /^\d{4}-\d{2}-\d{2}$/.test(dateOfBirth)
+    ? new Date(`${dateOfBirth}T00:00:00.000Z`)
+    : null;
+  const today = new Date().toISOString().slice(0, 10);
+  if (
+    !parsedDate ||
+    Number.isNaN(parsedDate.getTime()) ||
+    parsedDate.toISOString().slice(0, 10) !== dateOfBirth ||
+    dateOfBirth < "0001-01-01" ||
+    dateOfBirth > today
+  ) {
+    errors.push("Enter a valid date of birth that is not in the future.");
+  }
+  errors.push(...stayDateErrors);
+
+  if (errors.length) return { errors };
+  return {
+    value: {
+      full_name: fullName,
+      apartment_id: apartmentId,
+      number_of_adults: numberOfAdults,
+      number_of_children: numberOfChildren,
+      rent_amount: `${rentAmount.split(".")[0]}.${(rentAmount.split(".")[1] || "").padEnd(2, "0")}`,
+      security_deposit: `${securityDeposit.split(".")[0]}.${(securityDeposit.split(".")[1] || "").padEnd(2, "0")}`,
+      nationality,
+      gender,
+      date_of_birth: dateOfBirth,
+      ...stayDates,
+    },
+  };
+}
+
+const tenantSelect = `
+  SELECT t.tenant_id, t.user_id, u.email, t.full_name,
+         t.apartment_id, a.apartment_name, t.number_of_adults,
+         t.number_of_children, t.rent_amount, t.security_deposit,
+         t.total_amount, t.nationality, t.gender, t.date_of_birth,
+         t.arrival_date, t.departure_date,
+         t.created_at
+  FROM tenants t
+  JOIN users u ON u.user_id = t.user_id
+  JOIN apartments a ON a.apartment_id = t.apartment_id
+`;
+
+app.get("/api/tenant-apartments", requireAuthenticated, async (_request, response) => {
+  try {
+    const result = await pool.query(
+      `SELECT apartment_id, apartment_name
+       FROM apartments ORDER BY apartment_id ASC`,
+    );
+    response.json(result.rows);
+  } catch (error) {
+    console.error("Could not load tenant apartment options:", error);
+    response.status(500).json({ error: "Could not load apartment units." });
+  }
+});
+
+app.get("/api/tenants", requireOwner, async (_request, response) => {
+  try {
+    const result = await pool.query(
+      `${tenantSelect} ORDER BY t.created_at DESC, t.tenant_id DESC`,
+    );
+    response.json(result.rows);
+  } catch (error) {
+    console.error("Could not load tenants:", error);
+    response.status(500).json({ error: "Could not load tenants." });
+  }
+});
+
+app.get("/api/tenants/me", requireAuthenticated, async (request, response) => {
+  try {
+    const result = await pool.query(
+      `${tenantSelect} WHERE t.user_id = $1`,
+      [request.user.user_id],
+    );
+    response.json({ tenant: result.rows[0] || null });
+  } catch (error) {
+    console.error("Could not load your tenant registration:", error);
+    response.status(500).json({ error: "Could not load your tenant registration." });
+  }
+});
+
+app.get("/api/tenants/:id", requireOwner, async (request, response) => {
+  const tenantId = request.params.id;
+  if (!/^[1-9]\d*$/.test(tenantId) || BigInt(tenantId) > 9223372036854775807n) {
+    return response.status(400).json({ error: "Tenant ID is invalid." });
+  }
+
+  try {
+    const result = await pool.query(
+      `${tenantSelect} WHERE t.tenant_id = $1`,
+      [tenantId],
+    );
+    if (!result.rowCount) return response.status(404).json({ error: "Tenant not found." });
+    response.json({ tenant: result.rows[0] });
+  } catch (error) {
+    console.error("Could not load tenant details:", error);
+    response.status(500).json({ error: "Could not load tenant details." });
+  }
+});
+
+app.post("/api/tenants", requireAuthenticated, async (request, response) => {
+  const { value, errors } = validateTenant(request.body || {});
+  if (errors) return response.status(400).json({ error: errors.join(" ") });
+
+  let accountId = request.user.user_id;
+  if (request.user.role === "owner") {
+    const email =
+      typeof request.body?.email === "string"
+        ? request.body.email.trim().toLowerCase()
+        : "";
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) {
+      return response.status(400).json({ error: "Select an account with a valid email address." });
+    }
+    try {
+      const accountResult = await pool.query(
+        "SELECT user_id FROM users WHERE email = $1 AND role = 'resident'",
+        [email],
+      );
+      if (!accountResult.rowCount) {
+        return response.status(404).json({ error: "Create a resident account for this email before registering the tenant." });
+      }
+      accountId = accountResult.rows[0].user_id;
+    } catch (error) {
+      console.error("Could not find tenant account:", error);
+      return response.status(500).json({ error: "Could not verify the tenant account." });
+    }
+  }
+
+  try {
+    const inserted = await pool.query(
+      `INSERT INTO tenants (
+         user_id, apartment_id, full_name, number_of_adults, number_of_children,
+         rent_amount, security_deposit, nationality, gender, date_of_birth,
+         arrival_date, departure_date
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+       RETURNING tenant_id`,
+      [
+        accountId,
+        value.apartment_id,
+        value.full_name,
+        value.number_of_adults,
+        value.number_of_children,
+        value.rent_amount,
+        value.security_deposit,
+        value.nationality,
+        value.gender,
+        value.date_of_birth,
+        value.arrival_date,
+        value.departure_date,
+      ],
+    );
+    const tenantResult = await pool.query(
+      `${tenantSelect} WHERE t.tenant_id = $1`,
+      [inserted.rows[0].tenant_id],
+    );
+    response.status(201).json({ tenant: tenantResult.rows[0] });
+  } catch (error) {
+    if (error.code === "23505") {
+      return response.status(409).json({ error: "This account already has a tenant registration." });
+    }
+    if (error.code === "23503") {
+      return response.status(400).json({ error: "The selected apartment unit is no longer available." });
+    }
+    if (error.code === "23514" || error.code === "23502" || error.code === "22P02") {
+      return response.status(400).json({ error: "Tenant details are invalid." });
+    }
+    console.error("Could not register tenant:", error);
+    response.status(500).json({ error: "Could not register tenant." });
+  }
+});
+
+app.patch("/api/tenants/:id/dates", requireOwner, async (request, response) => {
+  const tenantId = request.params.id;
+  if (!/^[1-9]\d*$/.test(tenantId) || BigInt(tenantId) > 9223372036854775807n) {
+    return response.status(400).json({ error: "Tenant ID is invalid." });
+  }
+  const { value, errors } = validateTenantStayDates(request.body || {});
+  if (errors.length) return response.status(400).json({ error: errors.join(" ") });
+
+  try {
+    const updated = await pool.query(
+      `UPDATE tenants
+       SET arrival_date = $2, departure_date = $3
+       WHERE tenant_id = $1
+       RETURNING tenant_id`,
+      [tenantId, value.arrival_date, value.departure_date],
+    );
+    if (!updated.rowCount) return response.status(404).json({ error: "Tenant not found." });
+
+    const result = await pool.query(
+      `${tenantSelect} WHERE t.tenant_id = $1`,
+      [tenantId],
+    );
+    response.json({ tenant: result.rows[0] });
+  } catch (error) {
+    if (error.code === "23514" || error.code === "22P02") {
+      return response.status(400).json({ error: "Stay dates are invalid." });
+    }
+    console.error("Could not update tenant stay dates:", error);
+    response.status(500).json({ error: "Could not update tenant stay dates." });
+  }
+});
 
 async function issueSession(queryable, userId) {
   const token = randomBytes(32).toString("hex");
@@ -243,6 +554,76 @@ app.post("/api/auth/login", async (request, response) => {
   }
 });
 
+app.post("/api/auth/reset-password", async (request, response) => {
+  const email = typeof request.body?.email === "string"
+    ? request.body.email.trim().toLowerCase()
+    : "";
+  const recoveryCode = typeof request.body?.recovery_code === "string"
+    ? request.body.recovery_code.trim().toLowerCase()
+    : "";
+  const password = typeof request.body?.password === "string" ? request.body.password : "";
+  if (
+    !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ||
+    email.length > 254 ||
+    !/^[a-f0-9]{64}$/.test(recoveryCode)
+  ) {
+    return response.status(400).json({ error: "Recovery code is invalid or expired. Contact the owner for a new code." });
+  }
+  if (password.length < 8 || password.length > 128) {
+    return response.status(400).json({ error: "Password must be between 8 and 128 characters." });
+  }
+
+  let client;
+  let transactionStarted = false;
+  try {
+    client = await pool.connect();
+    await client.query("BEGIN");
+    transactionStarted = true;
+    const resetResult = await client.query(
+      `DELETE FROM password_reset_tokens AS recovery
+       USING users AS account
+       WHERE recovery.user_id = account.user_id
+         AND account.email = $1
+         AND account.role = 'resident'
+         AND recovery.token_hash = $2
+         AND recovery.expires_at > NOW()
+       RETURNING recovery.user_id`,
+      [email, hashRecoveryCode(recoveryCode)],
+    );
+    if (!resetResult.rowCount) {
+      await client.query("ROLLBACK");
+      transactionStarted = false;
+      return response.status(400).json({ error: "Recovery code is invalid or expired. Contact the owner for a new code." });
+    }
+
+    const salt = randomBytes(16).toString("hex");
+    const passwordHash = (await scrypt(password, salt, 64)).toString("hex");
+    const userId = resetResult.rows[0].user_id;
+    const userUpdate = await client.query(
+      "UPDATE users SET password_salt = $1, password_hash = $2 WHERE user_id = $3",
+      [salt, passwordHash, userId],
+    );
+    if (!userUpdate.rowCount) throw new Error("Reset account no longer exists.");
+    await client.query("DELETE FROM auth_sessions WHERE user_id = $1", [userId]);
+    await client.query("COMMIT");
+    transactionStarted = false;
+    clearSessionCookie(response);
+    response.json({ message: "Your password has been reset. Please sign in with your new password." });
+  } catch (error) {
+    if (client && transactionStarted) {
+      try {
+        await client.query("ROLLBACK");
+      } catch (rollbackError) {
+        console.error("Could not roll back password reset:", rollbackError);
+      }
+    }
+    console.error("Could not reset password:", error);
+    response.status(500).json({ error: "Could not reset your password. Please try again." });
+  } finally {
+    if (client) client.release();
+  }
+});
+
 app.post("/api/auth/logout", async (request, response) => {
   const token = getSessionToken(request);
   try {
@@ -254,6 +635,184 @@ app.post("/api/auth/logout", async (request, response) => {
   } catch (error) {
     console.error("Could not sign out:", error);
     response.status(500).json({ error: "Could not sign out." });
+  }
+});
+
+app.get("/api/users", requireOwner, async (_request, response) => {
+  try {
+    const result = await pool.query(
+      `SELECT user_id, full_name, email, role, created_at
+       FROM users
+       ORDER BY CASE WHEN role = 'owner' THEN 0 ELSE 1 END, full_name, user_id`,
+    );
+    response.json(result.rows);
+  } catch (error) {
+    console.error("Could not load users:", error);
+    response.status(500).json({ error: "Could not load users." });
+  }
+});
+
+app.post("/api/users/:id/password-recovery-code", requireOwner, async (request, response) => {
+  const userId = request.params.id;
+  if (!isValidUserId(userId)) {
+    return response.status(400).json({ error: "User ID is invalid." });
+  }
+
+  try {
+    const accountResult = await pool.query(
+      "SELECT user_id, full_name, email, role FROM users WHERE user_id = $1",
+      [userId],
+    );
+    const account = accountResult.rows[0];
+    if (!account) return response.status(404).json({ error: "User account not found." });
+    if (account.role !== "resident") {
+      return response.status(400).json({ error: "Recovery codes can only be issued for resident accounts." });
+    }
+
+    const recoveryCode = randomBytes(32).toString("hex");
+    await pool.query(
+      `INSERT INTO password_reset_tokens (user_id, token_hash, expires_at, created_at)
+       VALUES ($1, $2, NOW() + INTERVAL '30 minutes', NOW())
+       ON CONFLICT (user_id) DO UPDATE
+       SET token_hash = EXCLUDED.token_hash,
+           expires_at = EXCLUDED.expires_at,
+           created_at = NOW()`,
+      [account.user_id, hashRecoveryCode(recoveryCode)],
+    );
+    response.json({
+      user_id: account.user_id,
+      full_name: account.full_name,
+      email: account.email,
+      recovery_code: recoveryCode,
+      expires_in_minutes: 30,
+    });
+  } catch (error) {
+    console.error("Could not issue password recovery code:", error);
+    response.status(500).json({ error: "Could not issue a recovery code." });
+  }
+});
+
+app.patch("/api/users/:id/role", requireOwner, async (request, response) => {
+  const userId = request.params.id;
+  const role = request.body?.role;
+  if (!isValidUserId(userId)) {
+    return response.status(400).json({ error: "User ID is invalid." });
+  }
+  if (!["owner", "resident"].includes(role)) {
+    return response.status(400).json({ error: "Role must be owner or resident." });
+  }
+  if (userId === String(request.user.user_id) && role !== "owner") {
+    return response.status(400).json({ error: "You cannot change your own owner role." });
+  }
+
+  let client;
+  let transactionStarted = false;
+  try {
+    client = await pool.connect();
+    await client.query("BEGIN");
+    transactionStarted = true;
+    await client.query("SELECT pg_advisory_xact_lock(190773233)");
+    const targetResult = await client.query(
+      "SELECT user_id, role FROM users WHERE user_id = $1 FOR UPDATE",
+      [userId],
+    );
+    if (!targetResult.rowCount) {
+      await client.query("COMMIT");
+      transactionStarted = false;
+      return response.status(404).json({ error: "User not found." });
+    }
+
+    if (
+      targetResult.rows[0].role === "owner" &&
+      role !== "owner"
+    ) {
+      const ownerResult = await client.query(
+        "SELECT COUNT(*) AS owner_count FROM users WHERE role = 'owner'",
+      );
+      if (Number(ownerResult.rows[0].owner_count) <= 1) {
+        await client.query("ROLLBACK");
+        transactionStarted = false;
+        return response.status(409).json({ error: "The last owner cannot be changed to a resident." });
+      }
+    }
+
+    const result = await client.query(
+      `UPDATE users SET role = $2
+       WHERE user_id = $1
+       RETURNING user_id, full_name, email, role, created_at`,
+      [userId, role],
+    );
+    await client.query("COMMIT");
+    transactionStarted = false;
+    response.json(result.rows[0]);
+  } catch (error) {
+    if (client && transactionStarted) {
+      try {
+        await client.query("ROLLBACK");
+      } catch (rollbackError) {
+        console.error("Could not roll back user role change:", rollbackError);
+      }
+    }
+    console.error("Could not update user role:", error);
+    response.status(500).json({ error: "Could not update user role." });
+  } finally {
+    if (client) client.release();
+  }
+});
+
+app.delete("/api/users/:id", requireOwner, async (request, response) => {
+  const userId = request.params.id;
+  if (!isValidUserId(userId)) {
+    return response.status(400).json({ error: "User ID is invalid." });
+  }
+  if (userId === String(request.user.user_id)) {
+    return response.status(400).json({ error: "You cannot delete your own account while signed in." });
+  }
+
+  let client;
+  let transactionStarted = false;
+  try {
+    client = await pool.connect();
+    await client.query("BEGIN");
+    transactionStarted = true;
+    await client.query("SELECT pg_advisory_xact_lock(190773233)");
+    const targetResult = await client.query(
+      "SELECT user_id, role FROM users WHERE user_id = $1 FOR UPDATE",
+      [userId],
+    );
+    if (!targetResult.rowCount) {
+      await client.query("COMMIT");
+      transactionStarted = false;
+      return response.status(404).json({ error: "User not found." });
+    }
+
+    if (targetResult.rows[0].role === "owner") {
+      const ownerResult = await client.query(
+        "SELECT COUNT(*) AS owner_count FROM users WHERE role = 'owner'",
+      );
+      if (Number(ownerResult.rows[0].owner_count) <= 1) {
+        await client.query("ROLLBACK");
+        transactionStarted = false;
+        return response.status(409).json({ error: "The last owner cannot be deleted." });
+      }
+    }
+
+    await client.query("DELETE FROM users WHERE user_id = $1", [userId]);
+    await client.query("COMMIT");
+    transactionStarted = false;
+    response.json({ message: "User deleted." });
+  } catch (error) {
+    if (client && transactionStarted) {
+      try {
+        await client.query("ROLLBACK");
+      } catch (rollbackError) {
+        console.error("Could not roll back user deletion:", rollbackError);
+      }
+    }
+    console.error("Could not delete user:", error);
+    response.status(500).json({ error: "Could not delete user." });
+  } finally {
+    if (client) client.release();
   }
 });
 
@@ -791,6 +1350,11 @@ app.delete("/api/apartments/:id", requireOwner, async (request, response) => {
     }
     response.json({ message: "Apartment deleted successfully." });
   } catch (error) {
+    if (error.code === "23503") {
+      return response.status(409).json({
+        error: "This apartment cannot be deleted while tenants are registered to it.",
+      });
+    }
     handleDatabaseError(error, response);
   }
 });

@@ -5,7 +5,7 @@ const port = Number(process.env.PORT || 3000);
 initializeApp()
   .then(() => {
     app.listen(port, () => {
-      console.log(`La Grâce Apartments API listening on port ${port}`);
+      console.log(`WEST WIND APARTMENT API listening on port ${port}`);
     });
   })
   .catch((error) => {
