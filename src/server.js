@@ -40,7 +40,11 @@ function hashSessionToken(token) {
   return createHash("sha256").update(token).digest("hex");
 }
 
-function hashRecoveryCode(token) {
+function hashPasswordResetToken(token) {
+  return createHash("sha256").update(token).digest("hex");
+}
+
+function hashChargeSummaryToken(token) {
   return createHash("sha256").update(token).digest("hex");
 }
 
@@ -222,7 +226,8 @@ function validateTenant(body) {
 
 const tenantSelect = `
   SELECT t.tenant_id, t.user_id, u.email, t.full_name,
-         t.apartment_id, a.apartment_name, t.number_of_adults,
+         t.apartment_id, a.apartment_name, a.apartment_rooms,
+         a.type AS apartment_type, a.floor AS apartment_floor, t.number_of_adults,
          t.number_of_children, t.rent_amount, t.security_deposit,
          t.total_amount, t.nationality, t.gender, t.date_of_birth,
          t.arrival_date, t.departure_date,
@@ -267,6 +272,143 @@ app.get("/api/tenants/me", requireAuthenticated, async (request, response) => {
   } catch (error) {
     console.error("Could not load your tenant registration:", error);
     response.status(500).json({ error: "Could not load your tenant registration." });
+  }
+});
+
+app.post("/api/tenants/me/charge-summary", requireAuthenticated, async (request, response) => {
+  if (request.user.role !== "resident") {
+    return response.status(403).json({ error: "Resident access is required to create a charge summary." });
+  }
+
+  try {
+    const tenantResult = await pool.query(
+      `${tenantSelect} WHERE t.user_id = $1`,
+      [request.user.user_id],
+    );
+    const tenant = tenantResult.rows[0];
+    if (!tenant) return response.status(404).json({ error: "No resident record is linked to this account." });
+
+    const verificationToken = randomBytes(32).toString("hex");
+    const snapshot = {
+      document_type: "Resident Charge Summary",
+      document_reference: randomBytes(8).toString("hex").toUpperCase(),
+      resident_name: tenant.full_name,
+      apartment_name: tenant.apartment_name,
+      apartment_id: tenant.apartment_id,
+      rent_amount: String(tenant.rent_amount),
+      security_deposit: String(tenant.security_deposit),
+      total_amount: String(tenant.total_amount),
+      arrival_date: tenant.arrival_date,
+      departure_date: tenant.departure_date,
+      issued_at: new Date().toISOString(),
+    };
+    await pool.query(
+      `INSERT INTO resident_charge_summaries (user_id, token_hash, snapshot)
+       VALUES ($1, $2, $3::jsonb)`,
+      [request.user.user_id, hashChargeSummaryToken(verificationToken), JSON.stringify(snapshot)],
+    );
+    response.status(201).json({ verification_token: verificationToken, snapshot });
+  } catch (error) {
+    console.error("Could not create resident charge summary:", error);
+    response.status(500).json({ error: "Could not create your charge summary." });
+  }
+});
+
+app.get("/api/charge-summaries/verify/:token", async (request, response) => {
+  const token = typeof request.params.token === "string" ? request.params.token.toLowerCase() : "";
+  if (!/^[a-f0-9]{64}$/.test(token)) {
+    return response.status(400).json({ error: "Charge summary reference is invalid." });
+  }
+
+  try {
+    const result = await pool.query(
+      `SELECT snapshot, created_at
+       FROM resident_charge_summaries
+       WHERE token_hash = $1`,
+      [hashChargeSummaryToken(token)],
+    );
+    if (!result.rowCount) return response.status(404).json({ error: "Charge summary was not found." });
+    response.json(result.rows[0]);
+  } catch (error) {
+    console.error("Could not verify resident charge summary:", error);
+    response.status(500).json({ error: "Could not verify this charge summary." });
+  }
+});
+
+async function resolveResidentMessageThread(request, response) {
+  const residentId = request.params.residentId;
+  if (!isValidUserId(residentId)) {
+    response.status(400).json({ error: "Resident ID is invalid." });
+    return null;
+  }
+  if (request.user.role === "resident") {
+    if (residentId !== String(request.user.user_id)) {
+      response.status(403).json({ error: "You can only access your own conversation." });
+      return null;
+    }
+    return request.user.user_id;
+  }
+
+  const residentResult = await pool.query(
+    "SELECT user_id FROM users WHERE user_id = $1 AND role = 'resident'",
+    [residentId],
+  );
+  if (!residentResult.rowCount) {
+    response.status(404).json({ error: "Resident account not found." });
+    return null;
+  }
+  return residentResult.rows[0].user_id;
+}
+
+app.get("/api/resident-messages/:residentId", requireAuthenticated, async (request, response) => {
+  try {
+    const residentId = await resolveResidentMessageThread(request, response);
+    if (!residentId) return;
+    const result = await pool.query(
+      `SELECT message.message_id, message.resident_user_id, message.sender_user_id,
+              sender.full_name AS sender_name, sender.role AS sender_role,
+              message.message_body, message.created_at
+       FROM (
+         SELECT message_id, resident_user_id, sender_user_id, message_body, created_at
+         FROM resident_messages
+         WHERE resident_user_id = $1
+         ORDER BY created_at DESC, message_id DESC
+         LIMIT 200
+       ) AS message
+       JOIN users AS sender ON sender.user_id = message.sender_user_id
+       ORDER BY message.created_at, message.message_id`,
+      [residentId],
+    );
+    response.json(result.rows);
+  } catch (error) {
+    console.error("Could not load resident messages:", error);
+    response.status(500).json({ error: "Could not load this conversation." });
+  }
+});
+
+app.post("/api/resident-messages/:residentId", requireAuthenticated, async (request, response) => {
+  const messageBody = typeof request.body?.message === "string" ? request.body.message.trim() : "";
+  if (!messageBody || messageBody.length > 5000) {
+    return response.status(400).json({ error: "Message is required and must be 5000 characters or fewer." });
+  }
+
+  try {
+    const residentId = await resolveResidentMessageThread(request, response);
+    if (!residentId) return;
+    const result = await pool.query(
+      `INSERT INTO resident_messages (resident_user_id, sender_user_id, message_body)
+       VALUES ($1, $2, $3)
+       RETURNING message_id, resident_user_id, sender_user_id, message_body, created_at`,
+      [residentId, request.user.user_id, messageBody],
+    );
+    response.status(201).json({
+      ...result.rows[0],
+      sender_name: request.user.full_name,
+      sender_role: request.user.role,
+    });
+  } catch (error) {
+    console.error("Could not send resident message:", error);
+    response.status(500).json({ error: "Could not send your message." });
   }
 });
 
@@ -554,20 +696,81 @@ app.post("/api/auth/login", async (request, response) => {
   }
 });
 
+app.post("/api/auth/password-reset-requests", async (request, response) => {
+  const email = typeof request.body?.email === "string"
+    ? request.body.email.trim().toLowerCase()
+    : "";
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) {
+    return response.status(400).json({ error: "Enter a valid account email." });
+  }
+
+  try {
+    const accountResult = await pool.query(
+      "SELECT user_id FROM users WHERE email = $1 AND role = 'resident'",
+      [email],
+    );
+    if (accountResult.rowCount) {
+      const requestToken = randomBytes(32).toString("hex");
+      await pool.query(
+        `INSERT INTO password_reset_requests (user_id, token_hash, expires_at)
+         VALUES ($1, $2, NOW() + INTERVAL '24 hours')
+         ON CONFLICT (user_id) WHERE status = 'pending'
+         DO UPDATE SET token_hash = EXCLUDED.token_hash,
+                       expires_at = EXCLUDED.expires_at,
+                       created_at = NOW()`,
+        [accountResult.rows[0].user_id, hashPasswordResetToken(requestToken)],
+      );
+      return response.json({
+        message: "If this email belongs to a resident account, your request has been submitted. You can continue here if the owner approves it.",
+        request_token: requestToken,
+      });
+    }
+
+    response.json({
+      message: "If this email belongs to a resident account, your request has been submitted. You can continue here if the owner approves it.",
+      request_token: randomBytes(32).toString("hex"),
+    });
+  } catch (error) {
+    console.error("Could not submit password reset request:", error);
+    response.status(500).json({ error: "Could not submit your request. Please try again." });
+  }
+});
+
+app.post("/api/auth/password-reset-requests/status", async (request, response) => {
+  const requestToken = typeof request.body?.request_token === "string"
+    ? request.body.request_token.toLowerCase()
+    : "";
+  if (!/^[a-f0-9]{64}$/.test(requestToken)) {
+    return response.status(400).json({ error: "Password reset request is invalid." });
+  }
+
+  try {
+    const result = await pool.query(
+      `SELECT status, expires_at > NOW() AS is_valid
+       FROM password_reset_requests
+       WHERE token_hash = $1`,
+      [hashPasswordResetToken(requestToken)],
+    );
+    if (!result.rowCount) return response.json({ status: "pending" });
+    const requestStatus = result.rows[0].is_valid ? result.rows[0].status : "expired";
+    response.json({ status: requestStatus });
+  } catch (error) {
+    console.error("Could not check password reset request:", error);
+    response.status(500).json({ error: "Could not check your request. Please try again." });
+  }
+});
+
 app.post("/api/auth/reset-password", async (request, response) => {
   const email = typeof request.body?.email === "string"
     ? request.body.email.trim().toLowerCase()
     : "";
-  const recoveryCode = typeof request.body?.recovery_code === "string"
-    ? request.body.recovery_code.trim().toLowerCase()
+  const requestToken = typeof request.body?.request_token === "string"
+    ? request.body.request_token.trim().toLowerCase()
     : "";
   const password = typeof request.body?.password === "string" ? request.body.password : "";
-  if (
-    !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ||
-    email.length > 254 ||
-    !/^[a-f0-9]{64}$/.test(recoveryCode)
-  ) {
-    return response.status(400).json({ error: "Recovery code is invalid or expired. Contact the owner for a new code." });
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254 ||
+      !/^[a-f0-9]{64}$/.test(requestToken)) {
+    return response.status(400).json({ error: "This password reset request is invalid or expired." });
   }
   if (password.length < 8 || password.length > 128) {
     return response.status(400).json({ error: "Password must be between 8 and 128 characters." });
@@ -579,31 +782,41 @@ app.post("/api/auth/reset-password", async (request, response) => {
     client = await pool.connect();
     await client.query("BEGIN");
     transactionStarted = true;
-    const resetResult = await client.query(
-      `DELETE FROM password_reset_tokens AS recovery
-       USING users AS account
-       WHERE recovery.user_id = account.user_id
-         AND account.email = $1
-         AND account.role = 'resident'
-         AND recovery.token_hash = $2
-         AND recovery.expires_at > NOW()
-       RETURNING recovery.user_id`,
-      [email, hashRecoveryCode(recoveryCode)],
+    const requestResult = await client.query(
+      `SELECT user_id FROM password_reset_requests
+       WHERE token_hash = $1 AND status = 'approved' AND expires_at > NOW()`,
+      [hashPasswordResetToken(requestToken)],
     );
-    if (!resetResult.rowCount) {
+    if (!requestResult.rowCount) {
       await client.query("ROLLBACK");
       transactionStarted = false;
-      return response.status(400).json({ error: "Recovery code is invalid or expired. Contact the owner for a new code." });
+      return response.status(400).json({ error: "Your request has not been approved or has expired." });
+    }
+
+    const userId = requestResult.rows[0].user_id;
+    const accountResult = await client.query(
+      "SELECT user_id FROM users WHERE user_id = $1 AND email = $2 AND role = 'resident' FOR UPDATE",
+      [userId, email],
+    );
+    const approvedRequest = await client.query(
+      `SELECT request_id FROM password_reset_requests
+       WHERE token_hash = $1 AND user_id = $2 AND status = 'approved' AND expires_at > NOW()`,
+      [hashPasswordResetToken(requestToken), userId],
+    );
+    if (!accountResult.rowCount || !approvedRequest.rowCount) {
+      await client.query("ROLLBACK");
+      transactionStarted = false;
+      return response.status(400).json({ error: "Your request has not been approved or has expired." });
     }
 
     const salt = randomBytes(16).toString("hex");
     const passwordHash = (await scrypt(password, salt, 64)).toString("hex");
-    const userId = resetResult.rows[0].user_id;
     const userUpdate = await client.query(
       "UPDATE users SET password_salt = $1, password_hash = $2 WHERE user_id = $3",
       [salt, passwordHash, userId],
     );
     if (!userUpdate.rowCount) throw new Error("Reset account no longer exists.");
+    await client.query("DELETE FROM password_reset_requests WHERE user_id = $1", [userId]);
     await client.query("DELETE FROM auth_sessions WHERE user_id = $1", [userId]);
     await client.query("COMMIT");
     transactionStarted = false;
@@ -652,43 +865,53 @@ app.get("/api/users", requireOwner, async (_request, response) => {
   }
 });
 
-app.post("/api/users/:id/password-recovery-code", requireOwner, async (request, response) => {
-  const userId = request.params.id;
-  if (!isValidUserId(userId)) {
-    return response.status(400).json({ error: "User ID is invalid." });
+app.get("/api/password-reset-requests", requireOwner, async (_request, response) => {
+  try {
+    const result = await pool.query(
+      `SELECT request.request_id, request.user_id, request.created_at,
+              account.full_name, account.email
+       FROM password_reset_requests AS request
+       JOIN users AS account ON account.user_id = request.user_id
+       WHERE request.status = 'pending'
+         AND request.expires_at > NOW()
+         AND account.role = 'resident'
+       ORDER BY request.created_at`,
+    );
+    response.json(result.rows);
+  } catch (error) {
+    console.error("Could not load password reset requests:", error);
+    response.status(500).json({ error: "Could not load password reset requests." });
+  }
+});
+
+app.patch("/api/password-reset-requests/:id", requireOwner, async (request, response) => {
+  const requestId = request.params.id;
+  const status = request.body?.status;
+  if (!isValidUserId(requestId)) {
+    return response.status(400).json({ error: "Request ID is invalid." });
+  }
+  if (!["approved", "rejected"].includes(status)) {
+    return response.status(400).json({ error: "Request status must be approved or rejected." });
   }
 
   try {
-    const accountResult = await pool.query(
-      "SELECT user_id, full_name, email, role FROM users WHERE user_id = $1",
-      [userId],
+    const result = await pool.query(
+      `UPDATE password_reset_requests
+       SET status = $1,
+           expires_at = CASE WHEN $4 = 'approved' THEN NOW() + INTERVAL '30 minutes' ELSE expires_at END,
+           reviewed_at = NOW(),
+           reviewed_by = $2
+       WHERE request_id = $3 AND status = 'pending' AND expires_at > NOW()
+       RETURNING request_id`,
+      [status, request.user.user_id, requestId, status],
     );
-    const account = accountResult.rows[0];
-    if (!account) return response.status(404).json({ error: "User account not found." });
-    if (account.role !== "resident") {
-      return response.status(400).json({ error: "Recovery codes can only be issued for resident accounts." });
+    if (!result.rowCount) {
+      return response.status(404).json({ error: "This request is no longer pending or has expired." });
     }
-
-    const recoveryCode = randomBytes(32).toString("hex");
-    await pool.query(
-      `INSERT INTO password_reset_tokens (user_id, token_hash, expires_at, created_at)
-       VALUES ($1, $2, NOW() + INTERVAL '30 minutes', NOW())
-       ON CONFLICT (user_id) DO UPDATE
-       SET token_hash = EXCLUDED.token_hash,
-           expires_at = EXCLUDED.expires_at,
-           created_at = NOW()`,
-      [account.user_id, hashRecoveryCode(recoveryCode)],
-    );
-    response.json({
-      user_id: account.user_id,
-      full_name: account.full_name,
-      email: account.email,
-      recovery_code: recoveryCode,
-      expires_in_minutes: 30,
-    });
+    response.json({ request_id: result.rows[0].request_id, status });
   } catch (error) {
-    console.error("Could not issue password recovery code:", error);
-    response.status(500).json({ error: "Could not issue a recovery code." });
+    console.error("Could not update password reset request:", error);
+    response.status(500).json({ error: "Could not update password reset request." });
   }
 });
 
