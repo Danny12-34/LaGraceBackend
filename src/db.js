@@ -72,12 +72,16 @@ export async function initializeDatabase() {
       type VARCHAR(20) NOT NULL CHECK (type IN ('Furnished', 'Unfurnished')),
       floor INTEGER NOT NULL CHECK (floor >= 0),
       price NUMERIC(12, 2) NOT NULL DEFAULT 0 CHECK (price >= 0),
+      photo_mime_type VARCHAR(100),
+      photo_data BYTEA,
       unit_status VARCHAR(20) NOT NULL DEFAULT 'Available'
         CHECK (unit_status IN ('Available', 'Occupied')),
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
     ALTER TABLE apartments ADD COLUMN IF NOT EXISTS price NUMERIC(12, 2) NOT NULL DEFAULT 0;
+    ALTER TABLE apartments ADD COLUMN IF NOT EXISTS photo_mime_type VARCHAR(100);
+    ALTER TABLE apartments ADD COLUMN IF NOT EXISTS photo_data BYTEA;
     ALTER TABLE apartments ADD COLUMN IF NOT EXISTS unit_status VARCHAR(20) NOT NULL DEFAULT 'Available';
     ALTER TABLE apartments DROP CONSTRAINT IF EXISTS apartments_unit_status_check;
     ALTER TABLE apartments

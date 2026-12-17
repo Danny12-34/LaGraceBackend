@@ -17,6 +17,8 @@ const expenseReceiptTypes = new Set([
   "image/webp",
 ]);
 const expenseReceiptMaxBytes = 10 * 1024 * 1024;
+const apartmentPhotoTypes = new Set(["image/jpeg", "image/png", "image/webp", "image/gif"]);
+const apartmentPhotoMaxBytes = 5 * 1024 * 1024;
 const secureCookie = process.env.NODE_ENV === "production";
 const allowedOrigins = new Set([process.env.FRONTEND_ORIGIN || "http://localhost:5173"]);
 if (process.env.NODE_ENV !== "production") {
@@ -59,8 +61,8 @@ function hashBookingToken(token) {
   return createHash("sha256").update(token).digest("hex");
 }
 
-async function refreshApartmentStatuses() {
-  await pool.query(`
+async function refreshApartmentStatuses(queryable = pool) {
+  await queryable.query(`
     UPDATE apartments a
     SET unit_status = CASE
       WHEN EXISTS (
@@ -283,7 +285,8 @@ app.get("/api/booking-apartments", async (_request, response) => {
   try {
     await refreshApartmentStatuses();
     const result = await pool.query(
-      `SELECT apartment_id, apartment_name, apartment_rooms, type, floor, price, unit_status
+      `SELECT apartment_id, apartment_name, apartment_rooms, type, floor, price, unit_status,
+              photo_data IS NOT NULL AS has_photo
        FROM apartments ORDER BY apartment_id ASC`,
     );
     response.json(result.rows);
@@ -785,6 +788,127 @@ app.patch("/api/tenants/:id/dates", requireOwner, async (request, response) => {
   }
 });
 
+app.put("/api/tenants/:id", requireOwner, async (request, response) => {
+  const tenantId = request.params.id;
+  if (!/^[1-9]\d*$/.test(tenantId) || BigInt(tenantId) > 9223372036854775807n) {
+    return response.status(400).json({ error: "Tenant ID is invalid." });
+  }
+
+  const { value, errors } = validateTenant(request.body || {});
+  if (errors.length) return response.status(400).json({ error: errors.join(" ") });
+
+  const email =
+    typeof request.body?.email === "string"
+      ? request.body.email.trim().toLowerCase()
+      : "";
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) {
+    return response.status(400).json({ error: "Enter a valid email address." });
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const account = await client.query(
+      `SELECT user_id
+       FROM tenants
+       WHERE tenant_id = $1
+       FOR UPDATE`,
+      [tenantId],
+    );
+    if (!account.rowCount) {
+      await client.query("ROLLBACK");
+      return response.status(404).json({ error: "Tenant not found." });
+    }
+
+    await client.query(
+      `UPDATE users
+       SET full_name = $2, email = $3
+       WHERE user_id = $1`,
+      [account.rows[0].user_id, value.full_name, email],
+    );
+    const updated = await client.query(
+      `UPDATE tenants
+       SET apartment_id = $2, full_name = $3, number_of_adults = $4,
+           number_of_children = $5, rent_amount = $6, security_deposit = $7,
+           nationality = $8, gender = $9, date_of_birth = $10,
+           arrival_date = $11, departure_date = $12
+       WHERE tenant_id = $1
+       RETURNING tenant_id`,
+      [
+        tenantId,
+        value.apartment_id,
+        value.full_name,
+        value.number_of_adults,
+        value.number_of_children,
+        value.rent_amount,
+        value.security_deposit,
+        value.nationality,
+        value.gender,
+        value.date_of_birth,
+        value.arrival_date,
+        value.departure_date,
+      ],
+    );
+    if (!updated.rowCount) {
+      await client.query("ROLLBACK");
+      return response.status(404).json({ error: "Tenant not found." });
+    }
+
+    await refreshApartmentStatuses(client);
+    await client.query("COMMIT");
+
+    const result = await pool.query(
+      `${tenantSelect} WHERE t.tenant_id = $1`,
+      [tenantId],
+    );
+    response.json({ tenant: result.rows[0] });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    if (error.code === "23505") {
+      return response.status(409).json({ error: "This email address is already in use." });
+    }
+    if (error.code === "23503") {
+      return response.status(400).json({ error: "The selected apartment unit is invalid." });
+    }
+    if (error.code === "23514" || error.code === "23502" || error.code === "22P02") {
+      return response.status(400).json({ error: "Tenant details are invalid." });
+    }
+    console.error("Could not update tenant:", error);
+    response.status(500).json({ error: "Could not update tenant." });
+  } finally {
+    client.release();
+  }
+});
+
+app.delete("/api/tenants/:id", requireOwner, async (request, response) => {
+  const tenantId = request.params.id;
+  if (!/^[1-9]\d*$/.test(tenantId) || BigInt(tenantId) > 9223372036854775807n) {
+    return response.status(400).json({ error: "Tenant ID is invalid." });
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const deleted = await client.query(
+      "DELETE FROM tenants WHERE tenant_id = $1 RETURNING tenant_id",
+      [tenantId],
+    );
+    if (!deleted.rowCount) {
+      await client.query("ROLLBACK");
+      return response.status(404).json({ error: "Tenant not found." });
+    }
+    await refreshApartmentStatuses(client);
+    await client.query("COMMIT");
+    response.json({ message: "Tenant deleted successfully." });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error("Could not delete tenant:", error);
+    response.status(500).json({ error: "Could not delete tenant." });
+  } finally {
+    client.release();
+  }
+});
+
 async function issueSession(queryable, userId) {
   const token = randomBytes(32).toString("hex");
   await queryable.query(
@@ -813,7 +937,7 @@ function validateApartment(body) {
     errors.push("Number of rooms must be a positive whole number.");
   }
   if (!Number.isFinite(price) || price < 0) {
-    errors.push("Price must be a non-negative amount.");
+    errors.push("Amount must be a non-negative number.");
   }
   if (!Number.isInteger(floor) || floor < 0) {
     errors.push("Floor must be a whole number greater than or equal to zero.");
@@ -1807,7 +1931,8 @@ app.get("/api/apartments", requireOwner, async (_request, response) => {
   try {
     await refreshApartmentStatuses();
     const result = await pool.query(
-      `SELECT apartment_id, apartment_name, apartment_rooms, type, floor, price, unit_status
+      `SELECT apartment_id, apartment_name, apartment_rooms, type, floor, price, unit_status,
+              photo_data IS NOT NULL AS has_photo
        FROM apartments ORDER BY apartment_id ASC`,
     );
     response.json(result.rows);
@@ -1999,6 +2124,68 @@ app.post("/api/apartments", requireOwner, async (request, response) => {
       ],
     );
     response.status(201).json(result.rows[0]);
+  } catch (error) {
+    handleDatabaseError(error, response);
+  }
+});
+
+app.post(
+  "/api/apartments/:id/photo",
+  requireOwner,
+  express.raw({ type: "*/*", limit: "5mb" }),
+  async (request, response) => {
+    const id = Number(request.params.id);
+    if (!Number.isInteger(id) || id < 1) {
+      return response.status(400).json({ error: "Apartment ID must be a positive whole number." });
+    }
+
+    const mimeType = request.get("content-type")?.split(";")[0].trim().toLowerCase();
+    if (!apartmentPhotoTypes.has(mimeType)) {
+      return response.status(415).json({ error: "Use a JPEG, PNG, WebP, or GIF image." });
+    }
+    if (!Buffer.isBuffer(request.body) || !request.body.length) {
+      return response.status(400).json({ error: "Choose a photo to upload." });
+    }
+    if (request.body.length > apartmentPhotoMaxBytes) {
+      return response.status(413).json({ error: "Apartment photos must be 5 MB or smaller." });
+    }
+
+    try {
+      const result = await pool.query(
+        `UPDATE apartments
+         SET photo_mime_type = $2, photo_data = $3, updated_at = NOW()
+         WHERE apartment_id = $1
+         RETURNING apartment_id`,
+        [id, mimeType, request.body],
+      );
+      if (!result.rowCount) {
+        return response.status(404).json({ error: "Apartment not found." });
+      }
+      response.json({ message: "Apartment photo saved." });
+    } catch (error) {
+      handleDatabaseError(error, response);
+    }
+  },
+);
+
+app.get("/api/apartments/:id/photo", async (request, response) => {
+  const id = Number(request.params.id);
+  if (!Number.isInteger(id) || id < 1) {
+    return response.status(400).json({ error: "Apartment ID must be a positive whole number." });
+  }
+
+  try {
+    const result = await pool.query(
+      `SELECT photo_mime_type, photo_data
+       FROM apartments
+       WHERE apartment_id = $1 AND photo_data IS NOT NULL`,
+      [id],
+    );
+    if (!result.rowCount) return response.status(404).json({ error: "Apartment photo not found." });
+    response
+      .set("X-Content-Type-Options", "nosniff")
+      .type(result.rows[0].photo_mime_type)
+      .send(result.rows[0].photo_data);
   } catch (error) {
     handleDatabaseError(error, response);
   }
