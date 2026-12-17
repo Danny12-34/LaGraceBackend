@@ -61,8 +61,20 @@ function hashBookingToken(token) {
   return createHash("sha256").update(token).digest("hex");
 }
 
-async function refreshApartmentStatuses(queryable = pool) {
-  await queryable.query(`
+async function refreshApartmentStatuses(queryable = pool, tenantId = null) {
+  await queryable.query(
+    tenantId
+      ? `
+        UPDATE apartments a
+        SET unit_status = CASE
+          WHEN t.departure_date >= CURRENT_DATE THEN 'Occupied'
+          ELSE 'Available'
+        END,
+        updated_at = NOW()
+        FROM tenants t
+        WHERE t.tenant_id = $1 AND a.apartment_id = t.apartment_id
+      `
+      : `
     UPDATE apartments a
     SET unit_status = CASE
       WHEN EXISTS (
@@ -73,7 +85,9 @@ async function refreshApartmentStatuses(queryable = pool) {
       ELSE 'Available'
     END,
     updated_at = NOW()
-  `);
+  `,
+    tenantId ? [tenantId] : undefined,
+  );
 }
 
 function isValidUserId(userId) {
@@ -267,7 +281,6 @@ const tenantSelect = `
 
 app.get("/api/tenant-apartments", requireAuthenticated, async (_request, response) => {
   try {
-    await refreshApartmentStatuses();
     const result = await pool.query(
       `SELECT apartment_id, apartment_name, price
        FROM apartments
@@ -283,7 +296,6 @@ app.get("/api/tenant-apartments", requireAuthenticated, async (_request, respons
 
 app.get("/api/booking-apartments", async (_request, response) => {
   try {
-    await refreshApartmentStatuses();
     const result = await pool.query(
       `SELECT apartment_id, apartment_name, apartment_rooms, type, floor, price, unit_status,
               photo_data IS NOT NULL AS has_photo
@@ -777,7 +789,7 @@ app.patch("/api/tenants/:id/dates", requireOwner, async (request, response) => {
       `${tenantSelect} WHERE t.tenant_id = $1`,
       [tenantId],
     );
-    await refreshApartmentStatuses();
+    await refreshApartmentStatuses(pool, tenantId);
     response.json({ tenant: result.rows[0] });
   } catch (error) {
     if (error.code === "23514" || error.code === "22P02") {
@@ -854,7 +866,7 @@ app.put("/api/tenants/:id", requireOwner, async (request, response) => {
       return response.status(404).json({ error: "Tenant not found." });
     }
 
-    await refreshApartmentStatuses(client);
+    await refreshApartmentStatuses(client, tenantId);
     await client.query("COMMIT");
 
     const result = await pool.query(
@@ -1929,7 +1941,6 @@ app.delete("/api/videos/:category/:id", requireOwner, async (request, response) 
 
 app.get("/api/apartments", requireOwner, async (_request, response) => {
   try {
-    await refreshApartmentStatuses();
     const result = await pool.query(
       `SELECT apartment_id, apartment_name, apartment_rooms, type, floor, price, unit_status,
               photo_data IS NOT NULL AS has_photo
