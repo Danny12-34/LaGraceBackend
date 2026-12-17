@@ -795,7 +795,7 @@ app.put("/api/tenants/:id", requireOwner, async (request, response) => {
   }
 
   const { value, errors } = validateTenant(request.body || {});
-  if (errors.length) return response.status(400).json({ error: errors.join(" ") });
+  if (errors) return response.status(400).json({ error: errors.join(" ") });
 
   const email =
     typeof request.body?.email === "string"
