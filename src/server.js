@@ -10,6 +10,13 @@ const scrypt = promisify(callbackScrypt);
 let databaseInitialization;
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const SESSION_COOKIE = "la_grace_session";
+const expenseReceiptTypes = new Set([
+  "application/pdf",
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+]);
+const expenseReceiptMaxBytes = 10 * 1024 * 1024;
 const secureCookie = process.env.NODE_ENV === "production";
 const allowedOrigins = new Set([process.env.FRONTEND_ORIGIN || "http://localhost:5173"]);
 if (process.env.NODE_ENV !== "production") {
@@ -578,6 +585,67 @@ function validateApartment(body) {
       floor,
     },
   };
+}
+
+function validateExpense(body) {
+  const errors = [];
+  const description =
+    typeof body.description === "string" ? body.description.trim() : "";
+  const amountText = String(body.amount ?? "");
+  const amountIsValid = /^(?:\d{1,10})(?:\.\d{1,2})?$/.test(amountText);
+  const amountCents = amountIsValid
+    ? BigInt(amountText.split(".")[0]) * 100n +
+      BigInt((amountText.split(".")[1] || "").padEnd(2, "0"))
+    : null;
+  const expenseDate =
+    typeof body.expense_date === "string" ? body.expense_date : "";
+  const parsedDate = /^\d{4}-\d{2}-\d{2}$/.test(expenseDate)
+    ? new Date(`${expenseDate}T00:00:00.000Z`)
+    : null;
+
+  if (!description || description.length > 160) {
+    errors.push("Expense description is required and must be 160 characters or fewer.");
+  }
+  if (!amountIsValid || amountCents === 0n) {
+    errors.push("Amount must be greater than zero with up to two decimal places.");
+  } else if (amountCents > 999999999999n) {
+    errors.push("Amount exceeds the supported total.");
+  }
+  if (
+    !parsedDate ||
+    Number.isNaN(parsedDate.getTime()) ||
+    parsedDate.toISOString().slice(0, 10) !== expenseDate ||
+    expenseDate < "0001-01-01"
+  ) {
+    errors.push("Enter a valid expense date.");
+  }
+
+  if (errors.length) return { errors };
+  return {
+    value: {
+      description,
+      amount: `${amountText.split(".")[0]}.${(amountText.split(".")[1] || "").padEnd(2, "0")}`,
+      expense_date: expenseDate,
+    },
+  };
+}
+
+function hasExpectedExpenseReceiptSignature(mimeType, file) {
+  if (mimeType === "application/pdf") {
+    return file.length >= 5 && file.subarray(0, 5).toString("ascii") === "%PDF-";
+  }
+  if (mimeType === "image/jpeg") {
+    return file.length >= 3 &&
+      file[0] === 0xff && file[1] === 0xd8 && file[2] === 0xff;
+  }
+  if (mimeType === "image/png") {
+    return file.length >= 8 &&
+      file.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  }
+  return mimeType === "image/webp" &&
+    file.length >= 12 &&
+    file.subarray(0, 4).toString("ascii") === "RIFF" &&
+    file.subarray(8, 12).toString("ascii") === "WEBP";
 }
 
 function handleDatabaseError(error, response) {
@@ -1499,6 +1567,170 @@ app.get("/api/apartments", requireOwner, async (_request, response) => {
   }
 });
 
+app.get("/api/expenses", requireOwner, async (_request, response) => {
+  try {
+    const result = await pool.query(
+      `SELECT expense.expense_id, expense.description, expense.amount,
+              expense.expense_date, expense.created_at,
+              receipt.original_filename AS receipt_filename,
+              receipt.mime_type AS receipt_mime_type,
+              octet_length(receipt.receipt_data) AS receipt_size
+       FROM expenses expense
+       LEFT JOIN expense_receipts receipt ON receipt.expense_id = expense.expense_id
+       ORDER BY expense.expense_date DESC, expense.expense_id DESC`,
+    );
+    response.json(result.rows);
+  } catch (error) {
+    handleDatabaseError(error, response);
+  }
+});
+
+app.post(
+  "/api/expenses/:id/receipt",
+  requireOwner,
+  express.raw({ type: "*/*", limit: "10mb" }),
+  async (request, response) => {
+    if (!/^[1-9]\d*$/.test(request.params.id)) {
+      return response.status(400).json({ error: "Expense ID must be a positive whole number." });
+    }
+
+    const mimeType = request.get("content-type")?.split(";")[0].trim().toLowerCase();
+    if (!expenseReceiptTypes.has(mimeType)) {
+      return response.status(415).json({ error: "Upload a PDF, JPEG, PNG, or WebP receipt." });
+    }
+    if (!Buffer.isBuffer(request.body) || !request.body.length) {
+      return response.status(400).json({ error: "Choose a receipt file to upload." });
+    }
+    if (request.body.length > expenseReceiptMaxBytes) {
+      return response.status(413).json({ error: "Receipt files must be 10 MB or smaller." });
+    }
+    if (!hasExpectedExpenseReceiptSignature(mimeType, request.body)) {
+      return response.status(415).json({ error: "The receipt contents do not match the selected file type." });
+    }
+
+    const requestedFilename =
+      typeof request.query.filename === "string" ? request.query.filename : "";
+    const filename = requestedFilename
+      .replace(/\\/g, "/")
+      .split("/")
+      .pop()
+      .replace(/[\u0000-\u001f\u007f]/g, "")
+      .trim();
+    if (!filename || filename.length > 255) {
+      return response.status(400).json({ error: "Receipt filename is required and must be 255 characters or fewer." });
+    }
+
+    try {
+      const result = await pool.query(
+        `INSERT INTO expense_receipts
+           (expense_id, original_filename, mime_type, receipt_data)
+         SELECT expense.expense_id, $2, $3, $4
+         FROM expenses expense
+         WHERE expense.expense_id = $1
+         ON CONFLICT (expense_id) DO UPDATE
+         SET original_filename = EXCLUDED.original_filename,
+             mime_type = EXCLUDED.mime_type,
+             receipt_data = EXCLUDED.receipt_data,
+             updated_at = NOW()
+         RETURNING expense_id, original_filename, mime_type,
+                   octet_length(receipt_data) AS file_size`,
+        [request.params.id, filename, mimeType, request.body],
+      );
+      if (!result.rowCount) return response.status(404).json({ error: "Expense not found." });
+      response.status(201).json(result.rows[0]);
+    } catch (error) {
+      handleDatabaseError(error, response);
+    }
+  },
+);
+
+app.get("/api/expenses/:id/receipt", requireOwner, async (request, response) => {
+  if (!/^[1-9]\d*$/.test(request.params.id)) {
+    return response.status(400).json({ error: "Expense ID must be a positive whole number." });
+  }
+
+  try {
+    const result = await pool.query(
+      `SELECT receipt.original_filename, receipt.mime_type, receipt.receipt_data
+       FROM expense_receipts receipt
+       JOIN expenses expense ON expense.expense_id = receipt.expense_id
+       WHERE expense.expense_id = $1`,
+      [request.params.id],
+    );
+    if (!result.rowCount) return response.status(404).json({ error: "Receipt not found." });
+    response
+      .set("Cache-Control", "private, no-store")
+      .set("X-Content-Type-Options", "nosniff")
+      .attachment(result.rows[0].original_filename)
+      .type(result.rows[0].mime_type)
+      .send(result.rows[0].receipt_data);
+  } catch (error) {
+    handleDatabaseError(error, response);
+  }
+});
+
+app.post("/api/expenses", requireOwner, async (request, response) => {
+  const { value, errors } = validateExpense(request.body || {});
+  if (errors) return response.status(400).json({ error: errors.join(" ") });
+
+  try {
+    const result = await pool.query(
+      `INSERT INTO expenses (description, amount, expense_date)
+       VALUES ($1, $2, $3)
+       RETURNING expense_id, description, amount, expense_date, created_at`,
+      [
+        value.description,
+        value.amount,
+        value.expense_date,
+      ],
+    );
+    response.status(201).json(result.rows[0]);
+  } catch (error) {
+    handleDatabaseError(error, response);
+  }
+});
+
+app.put("/api/expenses/:id", requireOwner, async (request, response) => {
+  const id = Number(request.params.id);
+  if (!Number.isSafeInteger(id) || id < 1) {
+    return response.status(400).json({ error: "Expense ID must be a positive whole number." });
+  }
+  const { value, errors } = validateExpense(request.body || {});
+  if (errors) return response.status(400).json({ error: errors.join(" ") });
+
+  try {
+    const result = await pool.query(
+      `UPDATE expenses
+       SET description = $2, amount = $3, expense_date = $4
+       WHERE expense_id = $1
+       RETURNING expense_id, description, amount, expense_date, created_at`,
+      [id, value.description, value.amount, value.expense_date],
+    );
+    if (!result.rowCount) return response.status(404).json({ error: "Expense not found." });
+    response.json(result.rows[0]);
+  } catch (error) {
+    handleDatabaseError(error, response);
+  }
+});
+
+app.delete("/api/expenses/:id", requireOwner, async (request, response) => {
+  const id = Number(request.params.id);
+  if (!Number.isSafeInteger(id) || id < 1) {
+    return response.status(400).json({ error: "Expense ID must be a positive whole number." });
+  }
+
+  try {
+    const result = await pool.query(
+      "DELETE FROM expenses WHERE expense_id = $1 RETURNING expense_id",
+      [id],
+    );
+    if (!result.rowCount) return response.status(404).json({ error: "Expense not found." });
+    response.json({ message: "Expense deleted successfully." });
+  } catch (error) {
+    handleDatabaseError(error, response);
+  }
+});
+
 app.post("/api/apartments", requireOwner, async (request, response) => {
   const { value, errors } = validateApartment(request.body || {});
   if (errors) return response.status(400).json({ error: errors.join(" ") });
@@ -1575,7 +1807,7 @@ app.delete("/api/apartments/:id", requireOwner, async (request, response) => {
   } catch (error) {
     if (error.code === "23503") {
       return response.status(409).json({
-        error: "This apartment cannot be deleted while tenants are registered to it.",
+        error: "This apartment cannot be deleted while tenant or expense records are linked to it.",
       });
     }
     handleDatabaseError(error, response);
@@ -1586,7 +1818,9 @@ app.use((error, request, response, _next) => {
   if (error.status === 413) {
     const message = request.path.startsWith("/api/videos/")
       ? "Video must be 100 MB or smaller."
-      : "Image must be 5 MB or smaller.";
+      : /^\/api\/expenses\/[1-9]\d*\/receipt$/.test(request.path)
+        ? "Receipt files must be 10 MB or smaller."
+        : "Image must be 5 MB or smaller.";
     return response.status(413).json({ error: message });
   }
   if (error instanceof SyntaxError && "body" in error) {
