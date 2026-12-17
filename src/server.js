@@ -55,6 +55,25 @@ function hashChargeSummaryToken(token) {
   return createHash("sha256").update(token).digest("hex");
 }
 
+function hashBookingToken(token) {
+  return createHash("sha256").update(token).digest("hex");
+}
+
+async function refreshApartmentStatuses() {
+  await pool.query(`
+    UPDATE apartments a
+    SET unit_status = CASE
+      WHEN EXISTS (
+        SELECT 1 FROM tenants t
+        WHERE t.apartment_id = a.apartment_id
+          AND t.departure_date >= CURRENT_DATE
+      ) THEN 'Occupied'
+      ELSE 'Available'
+    END,
+    updated_at = NOW()
+  `);
+}
+
 function isValidUserId(userId) {
   return /^[1-9]\d*$/.test(userId) && BigInt(userId) <= 9223372036854775807n;
 }
@@ -246,14 +265,107 @@ const tenantSelect = `
 
 app.get("/api/tenant-apartments", requireAuthenticated, async (_request, response) => {
   try {
+    await refreshApartmentStatuses();
     const result = await pool.query(
-      `SELECT apartment_id, apartment_name
-       FROM apartments ORDER BY apartment_id ASC`,
+      `SELECT apartment_id, apartment_name, price
+       FROM apartments
+       WHERE unit_status = 'Available'
+       ORDER BY apartment_id ASC`,
     );
     response.json(result.rows);
   } catch (error) {
     console.error("Could not load tenant apartment options:", error);
     response.status(500).json({ error: "Could not load apartment units." });
+  }
+});
+
+app.get("/api/booking-apartments", async (_request, response) => {
+  try {
+    await refreshApartmentStatuses();
+    const result = await pool.query(
+      `SELECT apartment_id, apartment_name, apartment_rooms, type, floor, price, unit_status
+       FROM apartments ORDER BY apartment_id ASC`,
+    );
+    response.json(result.rows);
+  } catch (error) {
+    console.error("Could not load booking apartments:", error);
+    response.status(500).json({ error: "Could not load apartment units." });
+  }
+});
+
+app.get("/api/bookings/me", requireAuthenticated, async (request, response) => {
+  if (request.user.role !== "resident") {
+    return response.status(403).json({ error: "Resident access is required." });
+  }
+  try {
+    const result = await pool.query(
+      `SELECT b.*, a.apartment_name, a.apartment_rooms, a.type AS apartment_type,
+              a.floor AS apartment_floor, a.price, a.unit_status
+       FROM booking_requests b
+       JOIN apartments a ON a.apartment_id = b.apartment_id
+       WHERE b.user_id = $1`,
+      [request.user.user_id],
+    );
+    response.json({ booking: result.rows[0] || null });
+  } catch (error) {
+    console.error("Could not load your booking:", error);
+    response.status(500).json({ error: "Could not load your booking." });
+  }
+});
+
+app.post("/api/bookings", requireAuthenticated, async (request, response) => {
+  if (request.user.role !== "resident") {
+    return response.status(403).json({ error: "Resident access is required to submit a booking." });
+  }
+  const { value, errors } = validateTenant(request.body || {});
+  if (errors) return response.status(400).json({ error: errors.join(" ") });
+
+  try {
+    await refreshApartmentStatuses();
+    const available = await pool.query(
+      `SELECT apartment_id FROM apartments
+       WHERE apartment_id = $1 AND unit_status = 'Available'`,
+      [value.apartment_id],
+    );
+    if (!available.rowCount) {
+      return response.status(409).json({ error: "This apartment unit is no longer available." });
+    }
+
+    const verificationToken = randomBytes(32).toString("hex");
+    const inserted = await pool.query(
+      `INSERT INTO booking_requests (
+         user_id, apartment_id, full_name, number_of_adults, number_of_children,
+         rent_amount, security_deposit, nationality, gender, date_of_birth,
+         arrival_date, departure_date, verification_token_hash
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+       RETURNING *`,
+      [
+        request.user.user_id,
+        value.apartment_id,
+        value.full_name,
+        value.number_of_adults,
+        value.number_of_children,
+        value.rent_amount,
+        value.security_deposit,
+        value.nationality,
+        value.gender,
+        value.date_of_birth,
+        value.arrival_date,
+        value.departure_date,
+        hashBookingToken(verificationToken),
+      ],
+    );
+    response.status(201).json({ booking: inserted.rows[0], verification_token: verificationToken });
+  } catch (error) {
+    if (error.code === "23505") {
+      return response.status(409).json({ error: "A booking already exists for this account." });
+    }
+    if (error.code === "23514" || error.code === "23502" || error.code === "22P02") {
+      return response.status(400).json({ error: "Booking details are invalid." });
+    }
+    console.error("Could not submit booking:", error);
+    response.status(500).json({ error: "Could not submit your booking." });
   }
 });
 
@@ -266,6 +378,135 @@ app.get("/api/tenants", requireOwner, async (_request, response) => {
   } catch (error) {
     console.error("Could not load tenants:", error);
     response.status(500).json({ error: "Could not load tenants." });
+  }
+});
+
+app.get("/api/bookings", requireOwner, async (_request, response) => {
+  try {
+    const result = await pool.query(
+      `SELECT b.*, a.apartment_name, a.apartment_rooms, a.type AS apartment_type,
+              a.floor AS apartment_floor, a.price, a.unit_status
+       FROM booking_requests b
+       JOIN apartments a ON a.apartment_id = b.apartment_id
+       ORDER BY b.created_at DESC, b.booking_id DESC`,
+    );
+    response.json(result.rows);
+  } catch (error) {
+    console.error("Could not load bookings:", error);
+    response.status(500).json({ error: "Could not load bookings." });
+  }
+});
+
+app.patch("/api/bookings/:id/approve", requireOwner, async (request, response) => {
+  const bookingId = request.params.id;
+  if (!/^[1-9]\d*$/.test(bookingId) || BigInt(bookingId) > 9223372036854775807n) {
+    return response.status(400).json({ error: "Booking ID is invalid." });
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const bookingResult = await client.query(
+      `SELECT * FROM booking_requests WHERE booking_id = $1 FOR UPDATE`,
+      [bookingId],
+    );
+    const booking = bookingResult.rows[0];
+    if (!booking) {
+      await client.query("ROLLBACK");
+      return response.status(404).json({ error: "Booking not found." });
+    }
+    if (booking.status !== "pending") {
+      await client.query("ROLLBACK");
+      return response.status(409).json({ error: "This booking has already been reviewed." });
+    }
+
+    await client.query(
+      `INSERT INTO tenants (
+         user_id, apartment_id, full_name, number_of_adults, number_of_children,
+         rent_amount, security_deposit, nationality, gender, date_of_birth,
+         arrival_date, departure_date
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+      [
+        booking.user_id,
+        booking.apartment_id,
+        booking.full_name,
+        booking.number_of_adults,
+        booking.number_of_children,
+        booking.rent_amount,
+        booking.security_deposit,
+        booking.nationality,
+        booking.gender,
+        booking.date_of_birth,
+        booking.arrival_date,
+        booking.departure_date,
+      ],
+    );
+    await client.query(
+      `UPDATE booking_requests
+       SET status = 'approved', reviewed_at = NOW(), reviewed_by = $2
+       WHERE booking_id = $1`,
+      [bookingId, request.user.user_id],
+    );
+    await client.query(
+      `UPDATE apartments SET unit_status = 'Occupied', updated_at = NOW()
+       WHERE apartment_id = $1`,
+      [booking.apartment_id],
+    );
+    await client.query("COMMIT");
+    response.json({ message: "Booking approved." });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    if (error.code === "23505") {
+      return response.status(409).json({ error: "This resident already has a tenant registration." });
+    }
+    console.error("Could not approve booking:", error);
+    response.status(500).json({ error: "Could not approve this booking." });
+  } finally {
+    client.release();
+  }
+});
+
+app.patch("/api/bookings/:id/reject", requireOwner, async (request, response) => {
+  const bookingId = request.params.id;
+  if (!/^[1-9]\d*$/.test(bookingId) || BigInt(bookingId) > 9223372036854775807n) {
+    return response.status(400).json({ error: "Booking ID is invalid." });
+  }
+  try {
+    const result = await pool.query(
+      `UPDATE booking_requests
+       SET status = 'rejected', reviewed_at = NOW(), reviewed_by = $2
+       WHERE booking_id = $1 AND status = 'pending'
+       RETURNING booking_id`,
+      [bookingId, request.user.user_id],
+    );
+    if (!result.rowCount) return response.status(409).json({ error: "Booking was not found or already reviewed." });
+    response.json({ message: "Booking rejected." });
+  } catch (error) {
+    console.error("Could not reject booking:", error);
+    response.status(500).json({ error: "Could not reject this booking." });
+  }
+});
+
+app.get("/api/bookings/verify/:token", async (request, response) => {
+  const token = typeof request.params.token === "string" ? request.params.token.toLowerCase() : "";
+  if (!/^[a-f0-9]{64}$/.test(token)) {
+    return response.status(400).json({ error: "Booking reference is invalid." });
+  }
+  try {
+    const result = await pool.query(
+      `SELECT b.*, a.apartment_name, a.apartment_rooms, a.type AS apartment_type,
+              a.floor AS apartment_floor, a.price
+       FROM booking_requests b
+       JOIN apartments a ON a.apartment_id = b.apartment_id
+       WHERE b.verification_token_hash = $1 AND b.status = 'approved'`,
+      [hashBookingToken(token)],
+    );
+    if (!result.rowCount) return response.status(404).json({ error: "Approved booking was not found." });
+    response.json({ booking: result.rows[0] });
+  } catch (error) {
+    console.error("Could not verify booking:", error);
+    response.status(500).json({ error: "Could not verify this booking." });
   }
 });
 
@@ -494,6 +735,7 @@ app.post("/api/tenants", requireAuthenticated, async (request, response) => {
       `${tenantSelect} WHERE t.tenant_id = $1`,
       [inserted.rows[0].tenant_id],
     );
+    await refreshApartmentStatuses();
     response.status(201).json({ tenant: tenantResult.rows[0] });
   } catch (error) {
     if (error.code === "23505") {
@@ -532,6 +774,7 @@ app.patch("/api/tenants/:id/dates", requireOwner, async (request, response) => {
       `${tenantSelect} WHERE t.tenant_id = $1`,
       [tenantId],
     );
+    await refreshApartmentStatuses();
     response.json({ tenant: result.rows[0] });
   } catch (error) {
     if (error.code === "23514" || error.code === "22P02") {
@@ -556,6 +799,7 @@ function validateApartment(body) {
   const apartmentId = Number(body.apartment_id);
   const apartmentRooms = Number(body.apartment_rooms);
   const floor = Number(body.floor);
+  const price = Number(body.price);
   const apartmentName =
     typeof body.apartment_name === "string" ? body.apartment_name.trim() : "";
 
@@ -567,6 +811,9 @@ function validateApartment(body) {
   }
   if (!Number.isInteger(apartmentRooms) || apartmentRooms < 1) {
     errors.push("Number of rooms must be a positive whole number.");
+  }
+  if (!Number.isFinite(price) || price < 0) {
+    errors.push("Price must be a non-negative amount.");
   }
   if (!Number.isInteger(floor) || floor < 0) {
     errors.push("Floor must be a whole number greater than or equal to zero.");
@@ -583,6 +830,7 @@ function validateApartment(body) {
       apartment_rooms: apartmentRooms,
       type: body.type,
       floor,
+      price,
     },
   };
 }
@@ -1557,8 +1805,9 @@ app.delete("/api/videos/:category/:id", requireOwner, async (request, response) 
 
 app.get("/api/apartments", requireOwner, async (_request, response) => {
   try {
+    await refreshApartmentStatuses();
     const result = await pool.query(
-      `SELECT apartment_id, apartment_name, apartment_rooms, type, floor
+      `SELECT apartment_id, apartment_name, apartment_rooms, type, floor, price, unit_status
        FROM apartments ORDER BY apartment_id ASC`,
     );
     response.json(result.rows);
@@ -1737,15 +1986,16 @@ app.post("/api/apartments", requireOwner, async (request, response) => {
 
   try {
     const result = await pool.query(
-      `INSERT INTO apartments (apartment_id, apartment_name, apartment_rooms, type, floor)
-       VALUES ($1, $2, $3, $4, $5)
-       RETURNING apartment_id, apartment_name, apartment_rooms, type, floor`,
+      `INSERT INTO apartments (apartment_id, apartment_name, apartment_rooms, type, floor, price)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       RETURNING apartment_id, apartment_name, apartment_rooms, type, floor, price, unit_status`,
       [
         value.apartment_id,
         value.apartment_name,
         value.apartment_rooms,
         value.type,
         value.floor,
+        value.price,
       ],
     );
     response.status(201).json(result.rows[0]);
@@ -1769,15 +2019,17 @@ app.put("/api/apartments/:id", requireOwner, async (request, response) => {
   try {
     const result = await pool.query(
       `UPDATE apartments
-       SET apartment_name = $2, apartment_rooms = $3, type = $4, floor = $5, updated_at = NOW()
+       SET apartment_name = $2, apartment_rooms = $3, type = $4, floor = $5,
+           price = $6, updated_at = NOW()
        WHERE apartment_id = $1
-       RETURNING apartment_id, apartment_name, apartment_rooms, type, floor`,
+       RETURNING apartment_id, apartment_name, apartment_rooms, type, floor, price, unit_status`,
       [
         id,
         value.apartment_name,
         value.apartment_rooms,
         value.type,
         value.floor,
+        value.price,
       ],
     );
     if (!result.rowCount) {
