@@ -90,6 +90,35 @@ export async function refreshApartmentStatuses(queryable = pool, tenantId = null
   );
 }
 
+async function hasBookingDateConflict(
+  queryable,
+  apartmentId,
+  arrivalDate,
+  departureDate,
+  excludedBookingId = null,
+) {
+  const result = await queryable.query(
+    `
+      SELECT 1
+      FROM tenants
+      WHERE apartment_id = $1
+        AND $2 <= departure_date
+        AND $3 >= arrival_date
+      UNION ALL
+      SELECT 1
+      FROM booking_requests
+      WHERE apartment_id = $1
+        AND status = 'pending'
+        AND ($4::BIGINT IS NULL OR booking_id <> $4)
+        AND $2 <= departure_date
+        AND $3 >= arrival_date
+      LIMIT 1
+    `,
+    [apartmentId, arrivalDate, departureDate, excludedBookingId],
+  );
+  return result.rowCount > 0;
+}
+
 function isValidUserId(userId) {
   return /^[1-9]\d*$/.test(userId) && BigInt(userId) <= 9223372036854775807n;
 }
@@ -296,11 +325,25 @@ app.get("/api/tenant-apartments", requireAuthenticated, async (_request, respons
 
 app.get("/api/booking-apartments", async (_request, response) => {
   try {
+    await refreshApartmentStatuses();
     const result = await pool.query(
       `SELECT apartment_id, apartment_name, apartment_rooms, type, floor, price, unit_status,
-              photo_data IS NOT NULL AS has_photo
-       FROM apartments ORDER BY apartment_id ASC`,
+              photo_data IS NOT NULL AS has_photo,
+              COALESCE((
+                SELECT json_agg(
+                  json_build_object(
+                    'arrival_date', to_char(t.arrival_date, 'YYYY-MM-DD'),
+                    'departure_date', to_char(t.departure_date, 'YYYY-MM-DD')
+                  )
+                  ORDER BY t.arrival_date, t.departure_date
+                )
+                FROM tenants t
+                WHERE t.apartment_id = a.apartment_id
+                  AND t.departure_date >= CURRENT_DATE
+              ), '[]'::json) AS occupied_ranges
+       FROM apartments a ORDER BY apartment_id ASC`,
     );
+    response.setHeader("Cache-Control", "no-store");
     response.json(result.rows);
   } catch (error) {
     console.error("Could not load booking apartments:", error);
@@ -335,19 +378,26 @@ app.post("/api/bookings", requireAuthenticated, async (request, response) => {
   const { value, errors } = validateTenant(request.body || {});
   if (errors) return response.status(400).json({ error: errors.join(" ") });
 
+  const client = await pool.connect();
   try {
-    await refreshApartmentStatuses();
-    const available = await pool.query(
-      `SELECT apartment_id FROM apartments
-       WHERE apartment_id = $1 AND unit_status = 'Available'`,
-      [value.apartment_id],
-    );
-    if (!available.rowCount) {
-      return response.status(409).json({ error: "This apartment unit is no longer available." });
+    await client.query("BEGIN");
+    await client.query("SELECT pg_advisory_xact_lock($1)", [value.apartment_id]);
+    if (
+      await hasBookingDateConflict(
+        client,
+        value.apartment_id,
+        value.arrival_date,
+        value.departure_date,
+      )
+    ) {
+      await client.query("ROLLBACK");
+      return response.status(409).json({
+        error: "The selected dates overlap an existing occupied period.",
+      });
     }
 
     const verificationToken = randomBytes(32).toString("hex");
-    const inserted = await pool.query(
+    const inserted = await client.query(
       `INSERT INTO booking_requests (
          user_id, apartment_id, full_name, number_of_adults, number_of_children,
          rent_amount, security_deposit, nationality, gender, date_of_birth,
@@ -371,8 +421,10 @@ app.post("/api/bookings", requireAuthenticated, async (request, response) => {
         hashBookingToken(verificationToken),
       ],
     );
+    await client.query("COMMIT");
     response.status(201).json({ booking: inserted.rows[0], verification_token: verificationToken });
   } catch (error) {
+    await client.query("ROLLBACK");
     if (error.code === "23505") {
       return response.status(409).json({ error: "A booking already exists for this account." });
     }
@@ -381,6 +433,8 @@ app.post("/api/bookings", requireAuthenticated, async (request, response) => {
     }
     console.error("Could not submit booking:", error);
     response.status(500).json({ error: "Could not submit your booking." });
+  } finally {
+    client.release();
   }
 });
 
@@ -433,6 +487,22 @@ app.patch("/api/bookings/:id/approve", requireOwner, async (request, response) =
     if (booking.status !== "pending") {
       await client.query("ROLLBACK");
       return response.status(409).json({ error: "This booking has already been reviewed." });
+    }
+
+    await client.query("SELECT pg_advisory_xact_lock($1)", [booking.apartment_id]);
+    if (
+      await hasBookingDateConflict(
+        client,
+        booking.apartment_id,
+        booking.arrival_date,
+        booking.departure_date,
+        booking.booking_id,
+      )
+    ) {
+      await client.query("ROLLBACK");
+      return response.status(409).json({
+        error: "The selected dates overlap an existing occupied period.",
+      });
     }
 
     await client.query(
