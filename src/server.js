@@ -327,7 +327,13 @@ app.get("/api/booking-apartments", async (_request, response) => {
   try {
     await refreshApartmentStatuses();
     const result = await pool.query(
-      `SELECT apartment_id, apartment_name, apartment_rooms, type, floor, price, unit_status,
+      `SELECT apartment_id, apartment_name, apartment_rooms, type, floor, price,
+              CASE WHEN EXISTS (
+                SELECT 1
+                FROM tenants t
+                WHERE t.apartment_id = a.apartment_id
+                  AND t.departure_date >= CURRENT_DATE
+              ) THEN 'Occupied' ELSE 'Available' END AS unit_status,
               photo_data IS NOT NULL AS has_photo,
               COALESCE((
                 SELECT json_agg(
