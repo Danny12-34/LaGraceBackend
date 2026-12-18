@@ -1,9 +1,18 @@
-import app, { initializeApp } from "./server.js";
+import app, { initializeApp, refreshApartmentStatuses } from "./server.js";
 
 const port = Number(process.env.PORT || 3000);
 
 initializeApp()
-  .then(() => {
+  .then(async () => {
+    await refreshApartmentStatuses();
+
+    const statusRefreshTimer = setInterval(() => {
+      refreshApartmentStatuses().catch((error) => {
+        console.error("Could not refresh apartment statuses:", error);
+      });
+    }, 60 * 1000);
+    statusRefreshTimer.unref();
+
     app.listen(port, () => {
       console.log(`WEST WIND APARTMENT API listening on port ${port}`);
     });

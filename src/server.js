@@ -61,7 +61,7 @@ function hashBookingToken(token) {
   return createHash("sha256").update(token).digest("hex");
 }
 
-async function refreshApartmentStatuses(queryable = pool, tenantId = null) {
+export async function refreshApartmentStatuses(queryable = pool, tenantId = null) {
   await queryable.query(
     tenantId
       ? `
