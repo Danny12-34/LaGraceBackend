@@ -1677,6 +1677,7 @@ app.get("/api/images/:category", async (request, response) => {
               octet_length(photo_data) AS file_size
        FROM ${table} ORDER BY photo_id DESC`,
     );
+    response.setHeader("Cache-Control", "no-store");
     response.json(result.rows);
   } catch (error) {
     console.error("Could not load images:", error);
@@ -1801,6 +1802,7 @@ app.get("/api/images/:category/:id/file", async (request, response) => {
     if (!result.rowCount) return response.status(404).json({ error: "Image not found." });
     response
       .set("X-Content-Type-Options", "nosniff")
+      .set("Cache-Control", "no-store")
       .type(result.rows[0].mime_type)
       .send(result.rows[0].photo_data);
   } catch (error) {
@@ -1839,6 +1841,7 @@ app.get("/api/videos/:category", async (request, response) => {
               octet_length(video_data) AS file_size
        FROM ${table} ORDER BY video_id DESC`,
     );
+    response.setHeader("Cache-Control", "no-store");
     response.json(result.rows);
   } catch (error) {
     console.error("Could not load videos:", error);
@@ -1964,6 +1967,7 @@ app.get("/api/videos/:category/:id/file", async (request, response) => {
     response
       .set("X-Content-Type-Options", "nosniff")
       .set("Accept-Ranges", "bytes")
+      .set("Cache-Control", "no-store")
       .type(mimeType);
 
     const range = request.get("range");
